@@ -50,7 +50,6 @@ object CloudChannelSource {
         "https://ghproxy.mirror.skybyte.me/",
         "https://gh.qninq.cn/",
         "https://gh-proxy.gdpicp.top/",
-        "https://ghproxy.vip/",
         "https://gh-proxy.cc/",
         "https://ghproxy.net/",
     )
