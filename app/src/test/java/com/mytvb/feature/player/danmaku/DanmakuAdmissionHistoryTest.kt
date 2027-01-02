@@ -149,6 +149,14 @@ class DanmakuAdmissionHistoryTest {
         )
     }
 
+    @Test
+    fun exhaustedTimelineRechecksAtMaxRecheckIntervalRegardlessOfSpeed() {
+        assertEquals(1_000L, resolveDanmakuIdleExhaustedRecheckDelayMs())
+        assertEquals(1_000L, resolveDanmakuIdleExhaustedRecheckDelayMs(maxRecheckMs = 1_000L))
+        assertEquals(2_000L, resolveDanmakuIdleExhaustedRecheckDelayMs(maxRecheckMs = 2_000L))
+        assertEquals(1L, resolveDanmakuIdleExhaustedRecheckDelayMs(maxRecheckMs = 0L))
+    }
+
     private fun danmaku(timeMs: Int, dmid: Long?): Danmaku =
         Danmaku(
             timeMs = timeMs,

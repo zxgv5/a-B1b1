@@ -86,6 +86,10 @@ internal class DanmakuPlayer(
     @Volatile
     private var lastIdleWakeLatenessMs: Long = -1L
 
+    // Accessed only on the action thread. 时间线耗尽态边沿标记：仅用于「非耗尽→耗尽」
+    // 那一刻打一条诊断日志，耗尽期间（每 1s 一次 recheck）不重复打。
+    private var idleTimelineExhaustedLogged: Boolean = false
+
     @Volatile
     private var debugEnabled: Boolean = false
 
@@ -151,6 +155,7 @@ internal class DanmakuPlayer(
         actionHandler.post {
             frameLoopIdle = false
             idleWakeDrawRequested.set(false)
+            idleTimelineExhaustedLogged = false
             actionHandler.removeMessages(MSG_IDLE_WAKE)
             postFrameCallback()
         }
@@ -638,27 +643,48 @@ internal class DanmakuPlayer(
                     idleCycleCount.incrementAndGet()
                     // 进入空闲：注销 vsync 回调（省电），改用 Handler 定时唤醒。
                     Choreographer.getInstance().removeFrameCallback(frameCallback)
-                    schedule.nextWakeAtMs?.let { nextWakeAtMs ->
-                        val delayMs = resolveDanmakuIdleWakeDelayMs(
+                    // nextWakeAtMs == null = 时间线耗尽（已发布弹幕全部消费完，index == items.size）：
+                    // 也必须安排一次 MSG_IDLE_WAKE（maxRecheck 节流），否则帧循环续命链
+                    // （WAKE → draw → RESUME → FRAME_UPDATE → 本函数）全断，弹幕 smooth
+                    // 时钟冻结，直到下一次 append 才解卡；期间 drift 监督器还会周期性
+                    // hard sync 造成清屏闪跳。耗尽态延迟与 playbackSpeed 无关（recheck
+                    // 的对象是 append/seek 等外部状态，不是媒体时间差），恒 maxRecheck。
+                    val nextWakeAtMs = schedule.nextWakeAtMs
+                    val delayMs = if (nextWakeAtMs == null) {
+                        val exhaustedRecheckDelayMs = resolveDanmakuIdleExhaustedRecheckDelayMs()
+                        if (!idleTimelineExhaustedLogged) {
+                            idleTimelineExhaustedLogged = true
+                            if (AppLog.isEnabled) {
+                                AppLog.i(
+                                    DIAG_TAG,
+                                    "idle EXHAUSTED recheck in ${exhaustedRecheckDelayMs}ms " +
+                                        "items=${schedule.timelineSize} pos=${engineAction.currentPositionMs()}ms",
+                                )
+                            }
+                        }
+                        exhaustedRecheckDelayMs
+                    } else {
+                        idleTimelineExhaustedLogged = false
+                        resolveDanmakuIdleWakeDelayMs(
                             nextWakeAtMs = nextWakeAtMs,
                             currentPositionMs = engineAction.currentPositionMs(),
                             playbackSpeed = latestPlaybackSpeed,
                         )
-                        lastIdleWakeDelayMs = delayMs
-                        scheduledIdleWakeAtUptimeMs = SystemClock.uptimeMillis() + delayMs
-                        // 空闲进入打点已注释：active/pending 全空的空窗期每个唤醒周期一条
-                        // （60s 20+ 条，且存在同毫秒双打的重复），常态无信息量；此前用于
-                        // "引擎哑死"排查（ENTER 后无 WAKE/RESUME 而播放仍推进=弹幕停更），
-                        // 该问题已修，DanmakuPerf 的 idle=x/y/z 可见唤醒仍在跑。排查时恢复。
-                        // if (AppLog.isEnabled) {
-                        //     AppLog.i(
-                        //         DIAG_TAG,
-                        //         "idle ENTER pos=${engineAction.currentPositionMs()}ms nextWakeAt=${nextWakeAtMs}ms delay=${delayMs}ms"
-                        //     )
-                        // }
-                        removeMessages(MSG_IDLE_WAKE)
-                        sendEmptyMessageDelayed(MSG_IDLE_WAKE, delayMs)
                     }
+                    lastIdleWakeDelayMs = delayMs
+                    scheduledIdleWakeAtUptimeMs = SystemClock.uptimeMillis() + delayMs
+                    // 空闲进入打点已注释：active/pending 全空的空窗期每个唤醒周期一条
+                    // （60s 20+ 条，且存在同毫秒双打的重复），常态无信息量；此前用于
+                    // "引擎哑死"排查（ENTER 后无 WAKE/RESUME 而播放仍推进=弹幕停更），
+                    // 该问题已修，DanmakuPerf 的 idle=x/y/z 可见唤醒仍在跑。排查时恢复。
+                    // if (AppLog.isEnabled) {
+                    //     AppLog.i(
+                    //         DIAG_TAG,
+                    //         "idle ENTER pos=${engineAction.currentPositionMs()}ms nextWakeAt=${nextWakeAtMs}ms delay=${delayMs}ms"
+                    //     )
+                    // }
+                    removeMessages(MSG_IDLE_WAKE)
+                    sendEmptyMessageDelayed(MSG_IDLE_WAKE, delayMs)
                 }
             } catch (ie: InterruptedException) {
                 // Ignore.
@@ -701,6 +727,16 @@ internal class DanmakuPlayer(
         val maxTimeMs: Long,
     )
 }
+
+/**
+ * Timeline exhausted (all published items consumed): keep the idle wake chain
+ * alive by rechecking at a fixed wall-clock throttle. Unlike
+ * [resolveDanmakuIdleWakeDelayMs] there is no media-time delta to scale by
+ * playbackSpeed — the recheck watches for appends/seeks, not rate changes.
+ */
+internal fun resolveDanmakuIdleExhaustedRecheckDelayMs(
+    maxRecheckMs: Long = 1_000L,
+): Long = maxRecheckMs.coerceAtLeast(1L)
 
 /**
  * Keep sparse timelines asleep while still rechecking at most once per second

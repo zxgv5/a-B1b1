@@ -91,6 +91,8 @@ internal fun adjustedTimelineIndexAfterPrefixTrim(index: Int, droppedCount: Int)
 internal data class DanmakuFrameSchedule(
     var animate: Boolean,
     var nextWakeAtMs: Int?,
+    /** 时间线条目总数（含已消费），供耗尽态诊断日志使用。 */
+    var timelineSize: Int,
 )
 
 internal fun writeDanmakuRenderOrder(
@@ -266,7 +268,7 @@ internal class DanmakuEngine(
     // ---- Render snapshot (double buffer) ----
     private val snapshots = Array(3) { RenderSnapshot() }
     /** frameSchedule 复用输出实例（action 线程独占写读）。 */
-    private val frameScheduleOut = DanmakuFrameSchedule(animate = true, nextWakeAtMs = null)
+    private val frameScheduleOut = DanmakuFrameSchedule(animate = true, nextWakeAtMs = null, timelineSize = 0)
     @Volatile private var latestSnapshot: RenderSnapshot = snapshots[0]
     private var snapshotDirty: Boolean = true
     private var rebuildRequested: Boolean = true
@@ -972,10 +974,12 @@ internal class DanmakuEngine(
         if (active.isNotEmpty() || pending.isNotEmpty()) {
             frameScheduleOut.animate = true
             frameScheduleOut.nextWakeAtMs = null
+            frameScheduleOut.timelineSize = items.size
             return frameScheduleOut
         }
         frameScheduleOut.animate = false
         frameScheduleOut.nextWakeAtMs = items.getOrNull(index)?.timeMs()
+        frameScheduleOut.timelineSize = items.size
         return frameScheduleOut
     }
 
