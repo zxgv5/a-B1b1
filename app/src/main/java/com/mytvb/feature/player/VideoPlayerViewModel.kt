@@ -265,7 +265,15 @@ class VideoPlayerViewModel(
         // 播放 DNS 进程内缓存（TTL 300s、上限 64 host、LRU）：低配设备 SYSTEM 解析每次
         // 10~16s（cdn_net dns=16028ms），音视频流每几十秒 new 连接即重查 DNS 撞穿缓冲。
         // 套在 ipv4 过滤内侧：缓存存 SYSTEM 原始结果，ipv4_only 开关切换即时生效。
-        private val playbackDns: CachingDns = CachingDns()
+        // issue#210：delegate 换 FastDns 快慢双路并行竞争——UDP 直查活动网络 DNS 服务器
+        // 抢时间，system 解析并行兜底，绕开低配设备系统解析器等 AAAA 超时的 8~16s；
+        // 过期缓存由 CachingDns 走 stale 返回 + 后台刷新，播放中不再被 DNS 卡顿。
+        // dnsServersProvider 用 FastDns 默认实现（MyBLBLApplication.instance 的进程级
+        // context → ConnectivityManager 活动网络 dnsServers，lookup 时才访问 context）：
+        // 本字段在 companion 单例，不可捕获实例 appContext（静态泄漏前科见下方 client
+        // 注释），构造期也不得碰 context。playerOkHttpClient 未绑定特定 Network，
+        // UDP 查询用默认 socket 与播放同一默认网络。
+        private val playbackDns: CachingDns = CachingDns(delegate = FastDns())
         private val playerOkHttpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .connectTimeout(5, TimeUnit.SECONDS)
