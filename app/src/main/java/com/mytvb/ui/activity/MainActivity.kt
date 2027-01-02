@@ -1390,6 +1390,11 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
         binding.root.postDelayed({
             val target = anchor?.viewRef?.get()
             if (target?.isAttachedToWindow == true && target.isShown && target.isFocusable) {
+                // 锚点可能是左 UP 列表条目：直落前先抑制 FocusAutoSwitch 只抑制恢复那一次
+                // 落焦，防止恢复落焦被当成用户路过、300ms 后把 UP 筛选态切到落点行
+                val tabTarget = currentMainTabFocusTarget()
+                val targetPos = tabTarget?.upListAdapterPositionOf(target)
+                tabTarget?.suppressProgrammaticFocusAutoSwitch("overlay_anchor_restore", targetPos)
                 val result = target.requestFocus()
                 if (result) {
                     return@postDelayed
@@ -1438,12 +1443,16 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
             ?.tag == SETTINGS_OVERLAY_TAG
     }
 
+    private fun currentMainTabFocusTarget(): MainTabFocusTarget? {
+        val currentFragment = supportFragmentManager.findFragmentByTag("fragment_$currentFragmentIndex")
+        return currentFragment as? MainTabFocusTarget
+    }
+
     private fun focusCurrentMainContent(
         anchorView: View? = currentFocus,
         preferSpatialEntry: Boolean = false
     ): Boolean {
-        val currentFragment = supportFragmentManager.findFragmentByTag("fragment_$currentFragmentIndex")
-        return (currentFragment as? MainTabFocusTarget)
+        return currentMainTabFocusTarget()
             ?.focusEntryFromMainTab(anchorView, preferSpatialEntry) == true
     }
 
@@ -1640,9 +1649,16 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
                 AppLog.d("FocusTrace") { "restoreAfterExternalReturn no-focus tree, anchor=${lastExternalFocusAnchor?.get()?.javaClass?.simpleName}" }
                 val anchor = lastExternalFocusAnchor?.get()
                 if (anchor != null && anchor.isAttachedToWindow && anchor.isShown &&
-                    anchor.isFocusable && anchor.requestFocus()
+                    anchor.isFocusable
                 ) {
-                    return@post
+                    // 同 restoreFocusAfterOverlayPop：锚点直落前抑制左列表 FocusAutoSwitch
+                    // 只抑制恢复那一次落焦
+                    val tabTarget = currentMainTabFocusTarget()
+                    val targetPos = tabTarget?.upListAdapterPositionOf(anchor)
+                    tabTarget?.suppressProgrammaticFocusAutoSwitch("external_return_anchor", targetPos)
+                    if (anchor.requestFocus()) {
+                        return@post
+                    }
                 }
                 if (focusCurrentMainContent(anchor)) return@post
                 focusSidebarCurrentTab()

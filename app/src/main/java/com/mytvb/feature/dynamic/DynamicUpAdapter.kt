@@ -6,7 +6,9 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import android.os.SystemClock
 import com.mytvb.R
+import com.mytvb.core.common.log.AppLog
 import com.mytvb.databinding.CellFollowingBinding
 import com.mytvb.model.user.FollowingModel
 import com.mytvb.core.ui.focus.FocusAutoSwitch
@@ -24,11 +26,71 @@ class DynamicUpAdapter(
     private val onRightEdge: () -> Boolean = { false },
 ) : RecyclerView.Adapter<DynamicUpAdapter.ViewHolder>() {
 
+    companion object {
+        private const val TAG = "DynamicFrag"
+
+        /**
+         * 程序化焦点恢复的抑制窗时长。只需覆盖「requestFocus → onFocusChange 回调」的间隙
+         * （含 RecyclerViewFocusRestoreHelper 的 scrollToPosition+post 延迟落焦与 48ms 恢复
+         * 重试），过短会漏抑制、过长会吃掉用户紧随的手动方向键导航，500ms 折中。
+         */
+        private const val PROGRAMMATIC_FOCUS_SUPPRESS_WINDOW_MS = 500L
+    }
+
     private val items = ArrayList<FollowingModel>()
     private var selectedPosition = 0
     private var avatarLoadsEnabled = false
     private var autoSwitchToken = 0
     private var pendingAutoSwitchHolder: WeakReference<ViewHolder>? = null
+
+    /** 程序化恢复抑制窗截止时刻（elapsedRealtime），0 表示从未抑制过。 */
+    private var programmaticSuppressUntilMs = 0L
+    private var programmaticSuppressReason: String? = null
+
+    /**
+     * 抑制目标行（恢复预期落点）：null 表示「窗内一次性」，非 null 时窗内只有落到该行
+     * 的焦点变化才抑制，落到别的行按用户导航处理，不吞连按。
+     */
+    private var programmaticSuppressTargetPos: Int? = null
+
+    /**
+     * 程序化焦点恢复（进详情页返回/onHiddenChanged/overlay 弹出锚点恢复等由代码发起的
+     * requestFocus）落左列表前调用：只抑制恢复那一次落焦的 auto-switch（[targetPos]
+     * 为预期落点，null 退化为窗内首次左列表焦点回调即抑制），并作废已排队的陈旧 dwell
+     * （token 失效，等效 removeCallbacks——旧任务即使到点也直接 return）。
+     * 消费时机见 [consumeProgrammaticSuppress]；用户方向键导航不经过此方法。
+     */
+    fun beginProgrammaticFocusRestore(reason: String, targetPos: Int?) {
+        programmaticSuppressUntilMs =
+            SystemClock.elapsedRealtime() + PROGRAMMATIC_FOCUS_SUPPRESS_WINDOW_MS
+        programmaticSuppressReason = reason
+        programmaticSuppressTargetPos = targetPos
+        if (pendingAutoSwitchHolder != null) {
+            pendingAutoSwitchHolder = null
+            autoSwitchToken++
+        }
+    }
+
+    private fun activeProgrammaticSuppressReason(): String? =
+        programmaticSuppressReason?.takeIf {
+            SystemClock.elapsedRealtime() < programmaticSuppressUntilMs
+        }
+
+    private fun activeProgrammaticSuppressTargetPos(): Int? =
+        programmaticSuppressTargetPos?.takeIf {
+            SystemClock.elapsedRealtime() < programmaticSuppressUntilMs
+        }
+
+    /**
+     * 消费抑制状态：抑制窗内发生任何左列表焦点回调（无论 SUPPRESSED 还是用户已接管
+     * 走原逻辑）后立即清除——「只抑制恢复那一次落焦」。避免 requestFocus 未引起焦点
+     * 变化时残留，吞掉用户之后的导航。
+     */
+    private fun consumeProgrammaticSuppress() {
+        programmaticSuppressUntilMs = 0L
+        programmaticSuppressReason = null
+        programmaticSuppressTargetPos = null
+    }
 
     /**
      * UP 列表朝向：横屏是左侧竖列（左右键=跨栏跳转），竖屏是顶部横条（左右键=条内移动）。
@@ -143,9 +205,27 @@ class DynamicUpAdapter(
                 binding.textName.isSelected = hasFocus
                 if (hasFocus) {
                     onItemFocused?.invoke()
-                    if (FocusAutoSwitch.enabled()) {
-                        val pos = bindingAdapterPosition
-                        if (pos != RecyclerView.NO_POSITION && pos != selectedPosition) {
+                    val pos = bindingAdapterPosition
+                    val suppressReason = activeProgrammaticSuppressReason()
+                    val suppressTargetPos = activeProgrammaticSuppressTargetPos()
+                    when (
+                        UpAutoSwitchPolicy.decide(
+                            enabled = FocusAutoSwitch.enabled(),
+                            suppressReason = suppressReason,
+                            suppressTargetPos = suppressTargetPos,
+                            pos = pos,
+                            selectedPosition = selectedPosition
+                        )
+                    ) {
+                        UpAutoSwitchDecision.SUPPRESSED -> AppLog.i(
+                            TAG,
+                            "up auto-switch suppressed pos=$pos target=$suppressTargetPos reason=$suppressReason"
+                        )
+                        UpAutoSwitchDecision.SCHEDULED -> {
+                            AppLog.i(
+                                TAG,
+                                "up auto-switch dwell start pos=$pos selected=$selectedPosition"
+                            )
                             val token = ++autoSwitchToken
                             pendingAutoSwitchHolder = WeakReference(this)
                             v.postDelayed({
@@ -156,9 +236,20 @@ class DynamicUpAdapter(
                                 if (livePos == RecyclerView.NO_POSITION || livePos == selectedPosition) {
                                     return@postDelayed
                                 }
-                                items.getOrNull(livePos)?.let(onItemClick)
+                                items.getOrNull(livePos)?.let { up ->
+                                    AppLog.i(
+                                        TAG,
+                                        "up auto-switch fire pos=$livePos selected=$selectedPosition upId=${up.mid}"
+                                    )
+                                    onItemClick(up)
+                                }
                             }, FocusAutoSwitch.DWELL_DELAY_MS)
                         }
+                        UpAutoSwitchDecision.IDLE -> Unit
+                    }
+                    // 抑制只作用于恢复那一次落焦：窗内发生过左列表焦点变化即消费
+                    if (suppressReason != null) {
+                        consumeProgrammaticSuppress()
                     }
                 } else {
                     if (pendingAutoSwitchHolder?.get() === this) {

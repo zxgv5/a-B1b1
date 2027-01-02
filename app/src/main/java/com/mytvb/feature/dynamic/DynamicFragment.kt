@@ -680,11 +680,22 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
         return true
     }
 
-    private fun focusSelectedUpItem(): Boolean {
+    /**
+     * 程序化落焦左列表的唯一汇聚点。所有由代码发起的左列表焦点恢复都必须走这里：
+     * 先置 auto-switch 抑制窗（targetPos=选中行，只抑制恢复那一次落焦，防止被当成
+     * 用户路过、300ms 后改写 UP 筛选态），再落 [DynamicUpAdapter.getSelectedPosition]
+     * 选中行。[reason] 用于区分调用点，进诊断日志。
+     */
+    private fun focusSelectedUpItem(reason: String): Boolean {
         if (!isAdded || view == null || upAdapter.itemCount == 0) {
             return false
         }
         val targetPosition = upAdapter.getSelectedPosition().takeIf { it >= 0 } ?: 0
+        upAdapter.beginProgrammaticFocusRestore(reason, targetPosition)
+        AppLog.d(
+            TAG,
+            "up focus restore target=$targetPosition selected=${upAdapter.getSelectedPosition()} reason=$reason"
+        )
         binding.recyclerViewLeft.findViewHolderForAdapterPosition(targetPosition)?.itemView?.let { itemView ->
             return itemView.requestFocus()
         }
@@ -695,17 +706,13 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
         return true
     }
 
+    /**
+     * 从右列表进入左列表（视频卡片按左键）：不再几何就近落行——就近行可能非选中行，
+     * FocusAutoSwitch 开启时停留 300ms 即把筛选态切到落点行（用户筛选态被焦点迁移改写，
+     * 报告为「退出播放后右列表变回全部动态」）。统一落选中行，保持筛选态一致。
+     */
     private fun focusNearestUpItem(): Boolean {
-        val anchor = activity?.currentFocus
-        if (anchor != null && anchor.isDescendantOf(binding.recyclerViewRight)) {
-            return SpatialFocusNavigator.requestBestDescendant(
-                anchorView = anchor,
-                root = binding.recyclerViewLeft,
-                direction = View.FOCUS_LEFT,
-                fallback = { focusSelectedUpItem() }
-            )
-        }
-        return focusSelectedUpItem()
+        return focusSelectedUpItem(reason = "nearest_from_right")
     }
 
     private fun focusRightContent(): Boolean {
@@ -754,7 +761,7 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
             // 一律直接定位第一行第一个视频——不再对左列表做空间搜索，
             // 否则焦点会先落在与侧栏按钮同一水平线的 UP 主项上（v2.1.14 反馈）
             if (anchorView != null && anchorView.isDescendantOf(binding.recyclerViewLeft)) {
-                if (focusSelectedUpItem()) {
+                if (focusSelectedUpItem(reason = "entry_anchor_left")) {
                     return true
                 }
             } else if (focusRightContent()) {
@@ -801,7 +808,7 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
         if (!binding.root.hasFocus()) {
             return false
         }
-        if (binding.recyclerViewRight.hasFocus() && focusSelectedUpItem()) {
+        if (binding.recyclerViewRight.hasFocus() && focusSelectedUpItem(reason = "back_from_right")) {
             return true
         }
         return (activity as? MainActivity)?.focusSidebarCurrentTab() == true
@@ -809,6 +816,31 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
 
     override fun focusEntryFromMainTab(anchorView: View?, preferSpatialEntry: Boolean): Boolean {
         return focusPrimaryContent(anchorView, preferSpatialEntry)
+    }
+
+    /**
+     * MainActivity 的锚点直落恢复（overlay 弹出/外部 Activity 返回）在 requestFocus 前调用：
+     * 锚点可能是左列表条目，先置抑制窗只抑制恢复那一次落焦（[targetPos] 为锚点所在行，
+     * null 退化为窗内一次性）。落焦点仍由 MainActivity 的 requestFocus 完成，这里只关
+     * auto-switch。
+     */
+    override fun suppressProgrammaticFocusAutoSwitch(reason: String, targetPos: Int?) {
+        if (::upAdapter.isInitialized) {
+            upAdapter.beginProgrammaticFocusRestore(reason, targetPos)
+            AppLog.d(TAG, "up focus suppress set reason=$reason targetPos=$targetPos")
+        }
+    }
+
+    override fun upListAdapterPositionOf(view: View): Int? {
+        if (!isAdded || !::upAdapter.isInitialized) {
+            return null
+        }
+        if (!view.isDescendantOf(binding.recyclerViewLeft)) {
+            return null
+        }
+        val holder = binding.recyclerViewLeft.findContainingViewHolder(view) ?: return null
+        val pos = holder.bindingAdapterPosition
+        return pos.takeIf { it != RecyclerView.NO_POSITION }
     }
 
     private fun View.isDescendantOf(ancestor: View): Boolean {
@@ -845,12 +877,12 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
                 if (focusRightContent()) {
                     true
                 } else {
-                    fallbackToAlternate && focusSelectedUpItem()
+                    fallbackToAlternate && focusSelectedUpItem(reason = "fallback_left_from_right")
                 }
             }
 
             ContentFocusTarget.LEFT_UP_LIST -> {
-                if (focusSelectedUpItem()) {
+                if (focusSelectedUpItem(reason = "preferred_left_up_list")) {
                     true
                 } else {
                     fallbackToAlternate && focusRightContent()
