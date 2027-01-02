@@ -434,6 +434,11 @@ class VideoPlayerViewModel(
 
     fun cancelResumeProgress() {
         _resumeHint.value = null
+        // 用户取消续播后须清掉首帧看门狗武装时的起播位置快照：否则 seekTo(0) 后 liveMs=0，
+        // 看门狗到点的位置回退会把续播位置带回，换线重建表现为"提示消失但仍从上次位置播"。
+        val armedMs = armedWatchdogResumePositionMs
+        armedWatchdogResumePositionMs = 0L
+        AppLog.d("PlaybackCdn", "resume_cancel armedMs=$armedMs->0")
     }
 
     fun clearResumeHint() {
